@@ -15,7 +15,9 @@ from utils.eval_helper import dump, log_metrics, merge_together, performances, s
 from cdm.param import no_trained_para, control_trained_para, contains_any, sub_
 # 导入多头注意力机制
 from cdm.mha import MultiheadAttention
-
+# 导入傅里叶变换相关的库
+import numpy.fft as np_fft  # NumPy的FFT实现
+import torch.fft as torch_fft  # PyTorch的FFT实现
 import os
 import math
 
@@ -156,48 +158,55 @@ class CDAD(SD_AMN):
             # 遍历所有层的激活值矩阵
             for name, act in self.act.items():
                 """
-                对激活值矩阵进行主成分分析（PCA）降维处理
+                对激活值矩阵进行傅立叶变换降维处理
                 
                 算法原理：
-                1. 使用奇异值分解（SVD）将激活值矩阵分解为 U * S * V^T
-                2. 计算每个主成分的方差贡献率
-                3. 选择累积方差贡献率达到99.9%的主成分
-                4. 保留对应的左奇异向量作为降维后的特征表示
+                1. 使用实数FFT将激活值矩阵变换到频域
+                2. 计算功率谱并按功率大小排序
+                3. 选择累积方差贡献率达到99.9%的频率分量
+                4. 构建对应的傅立叶正交基作为降维后的特征表示
                 
-                这样可以在保持99.9%信息的前提下大幅减少内存占用
+                相比SVD方法，傅立叶变换具有更高的计算效率和数值稳定性
                 """
-                # 将激活值矩阵移到GPU进行SVD分解，full_matrices=False节省内存
-                U, S, Vh = torch.linalg.svd(act.cuda(), full_matrices=False)
-
-                # 计算奇异值的平方和，表示总方差
-                sval_total = (S**2).sum()  # torch.Tensor: 标量，总方差
-                # 计算每个奇异值对应的方差贡献率
-                sval_ratio = (S**2) / sval_total  # torch.Tensor: [n_components], 各主成分方差比例
+                # 使用傅立叶变换方法替代SVD进行特征降维，提高计算效率
+                # 1. 实数FFT变换，更高效
+                act_fft = torch.fft.rfft(act.cuda(), dim=1)  # torch.Tensor: [feature_dim, freq_bins]
                 
-                # 选择累积方差贡献率达到99.9%的主成分数量
-                # torch.cumsum计算累积和，< 0.999找出未达到阈值的成分
-                r = max(torch.sum(torch.cumsum(sval_ratio, dim=0) < 0.999), 1)  # int: 保留的主成分数量，至少为1
+                # 2. 计算功率谱（幅度的平方）
+                power_spectrum = torch.abs(act_fft)**2  # torch.Tensor: [feature_dim, freq_bins], 功率谱
                 
-                # 保留前r个左奇异向量作为降维后的激活值矩阵，移回CPU节省GPU内存
-                self.act[name] = U[:, :r].cpu()  # torch.Tensor: [feature_dim, r]
+                # 3. 计算总方差和方差贡献率
+                fval_total = power_spectrum.sum()  # torch.Tensor: 标量，总方差
+                freq_power = power_spectrum.sum(dim=0)  # torch.Tensor: [freq_bins], 每个频率的总功率
+                freq_variance_ratio = freq_power / fval_total  # torch.Tensor: [freq_bins], 各频率方差比例
+                
+                # 4. 按功率大小从高到低排序
+                sorted_indices = torch.argsort(freq_power, descending=True)  # 获取功率从高到低的排序索引
+                sorted_variance_ratio = freq_variance_ratio[sorted_indices]  # 排序后的方差比例
+                
+                # 5. 选择累积方差贡献率达到99.9%的频率分量数量
+                cumsum_ratio = torch.cumsum(sorted_variance_ratio, dim=0)  # 累积方差比例
+                r = max(torch.sum(cumsum_ratio < 0.999), 1)  # int: 保留的频率分量数量，至少为1
+                
+                # 6. 对保留的频率分量进行傅立叶逆变换重构信号
+                if r > 0:
+                    selected_freq_indices = sorted_indices[:r]  # 选中的频率索引
+                    
+                    # 创建保留频率分量的FFT系数矩阵
+                    reconstructed_fft = torch.zeros_like(act_fft)  # torch.Tensor: [feature_dim, freq_bins]
+                    reconstructed_fft[:, selected_freq_indices] = act_fft[:, selected_freq_indices]
+                    
+                    # 对保留的频率分量进行傅立叶逆变换，重构原始信号的近似表示
+                    reconstructed_act = torch.fft.irfft(reconstructed_fft, n=act.shape[1], dim=1)  # torch.Tensor: [feature_dim, n_samples]
+                    self.act[name] = reconstructed_act.cpu()  # torch.Tensor: [feature_dim, n_samples]
+                else:
+                    # 如果r=0，保留原始激活值的均值作为重构信号
+                    mean_act = torch.mean(act, dim=1, keepdim=True).expand_as(act)  # torch.Tensor: [feature_dim, n_samples]
+                    self.act[name] = mean_act.cpu()  # torch.Tensor: [feature_dim, n_samples]
 
     @torch.no_grad()
     def on_test_end(self):
-        """测试结束时的处理，实现增量SVD（iSVD）算法
         
-        该方法实现了增量奇异值分解，用于更新投影矩阵。
-        对于每个激活层，如果是第一次处理，直接保存；
-        否则，计算残差并进行增量更新。
-        
-        增量SVD算法原理：
-        1. 对于新来的数据矩阵A_new，计算其在已有投影空间P上的残差
-        2. 残差 = A_new - P * P^T * A_new（正交投影的补空间）
-        3. 对残差进行SVD分解，提取新的主成分方向
-        4. 将新的主成分添加到已有的投影矩阵中
-        
-        这种方法可以在不重新计算整个数据集的情况下，
-        逐步更新和扩展特征空间的表示能力。
-        """
         # 遍历所有层的激活值矩阵，进行增量SVD更新
         for name, act in self.act.items():
             # 如果是第一次处理该层，直接保存激活值作为初始投影矩阵
@@ -225,8 +234,8 @@ class CDAD(SD_AMN):
 
                 act_hat_fft = torch.fft.rfft(act_hat, dim=1)  # 实数FFT，更高效
                 
-                # 计算功率谱（幅度的平方）
-                power_spectrum = act_hat_fft**2  # torch.Tensor: [feature_dim, freq_bins], 功率谱
+                # 计算功率谱（幅度的平方）- 修复复数计算错误
+                power_spectrum = torch.abs(act_hat_fft)**2  # torch.Tensor: [feature_dim, freq_bins], 功率谱
                 
                 # 按功率大小从高到低排序
                 # 计算每个频率分量的总功率

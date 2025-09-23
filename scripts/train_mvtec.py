@@ -32,11 +32,18 @@ def main(args):
 
         model.set_log_name(log_name + f'/task{i}')
 
+        # Ensure checkpoint directory exists
+        import os
+        checkpoint_dir = f'./incre_val/{log_name}/'
+        os.makedirs(checkpoint_dir, exist_ok=True)
+
         ckpt_callback_val = ModelCheckpoint(
             monitor='val_acc',
-            dirpath=f'./incre_val/{log_name}/',
+            dirpath=checkpoint_dir,
             filename=f'task{i}_best',
-            mode='max')
+            mode='max',
+            save_last=True,
+            save_top_k=1)
 
         trainer = pl.Trainer(gpus=1, precision=32,
                     callbacks=[ckpt_callback_val, ],
@@ -48,13 +55,29 @@ def main(args):
                     )
 
 
-        train_dataloader = DataLoader(train_dataset[i], num_workers=8, batch_size=args.batch_size, shuffle=True)
-        gpm_dataloader = DataLoader(train_dataset[i], num_workers=8, batch_size=args.gpm_batch_size, shuffle=False)
-        test_dataloader = DataLoader(test_dataset[i], num_workers=8, batch_size=args.batch_size, shuffle=False)
+        # 单GPU训练配置
+        effective_batch_size = args.batch_size
+        effective_gpm_batch_size = args.gpm_batch_size
+        
+        train_dataloader = DataLoader(train_dataset[i], num_workers=8, batch_size=effective_batch_size, shuffle=True)
+        gpm_dataloader = DataLoader(train_dataset[i], num_workers=8, batch_size=effective_gpm_batch_size, shuffle=False)
+        test_dataloader = DataLoader(test_dataset[i], num_workers=8, batch_size=effective_batch_size, shuffle=False)
 
         trainer.fit(model, train_dataloaders=train_dataloader, val_dataloaders=test_dataloader)
         
-        model.load_state_dict(load_state_dict(trainer.checkpoint_callback.best_model_path, location='cuda'), strict=False)
+        # Load checkpoint: prefer best model, fallback to last model
+        checkpoint_path = None
+        if ckpt_callback_val.best_model_path and ckpt_callback_val.best_model_path.strip():
+            checkpoint_path = ckpt_callback_val.best_model_path
+            print(f"Loading best model from: {checkpoint_path}")
+        elif ckpt_callback_val.last_model_path and ckpt_callback_val.last_model_path.strip():
+            checkpoint_path = ckpt_callback_val.last_model_path
+            print(f"Loading last model from: {checkpoint_path}")
+        else:
+            print(f"Warning: No checkpoint found for task {i}, using current model state")
+        
+        if checkpoint_path:
+            model.load_state_dict(load_state_dict(checkpoint_path, location='cuda'), strict=False)
 
         # test is used to process gradient projection
         trainer.test(model, dataloaders=gpm_dataloader)
@@ -71,15 +94,15 @@ if __name__ == "__main__":
 
     parser.add_argument("--seed", default=1, type=int)
 
-    parser.add_argument("--batch_size", default=12, type=int)
+    parser.add_argument("--batch_size", default=4, type=int)
 
-    parser.add_argument("--gpm_batch_size", default=1, type=int)
+    parser.add_argument("--gpm_batch_size", default=2, type=int)
 
     parser.add_argument("--learning_rate", default=1e-5, type=float)
 
-    parser.add_argument("--max_epoch", default=500, type=int)
+    parser.add_argument("--max_epoch", default=1, type=int)
 
-    parser.add_argument("--check_v", default=25, type=int)
+    parser.add_argument("--check_v", default=1, type=int)
 
     args = parser.parse_args()
 
